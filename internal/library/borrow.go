@@ -246,11 +246,37 @@ func Shared() (*Bundle, error) {
 		names = append(names, s)
 		dirs = append(dirs, realDir(skillDir(s.Name)))
 	}
+	tr := &tracer{}
 	for i, c := range readSkillsMax(dirs, maxSharedFile, maxSharedAll) {
 		c.Name, c.Agents = names[i].Name, orNone(slices.Sorted(slices.Values(names[i].Agents)))
+		c.Source, c.From = sharedOrigin(tr, names[i])
 		b.Skills = append(b.Skills, c)
 	}
 	return b, nil
+}
+
+// sharedOrigin is where a skill of this Library came from, as far as
+// another magpie's page groups it: a GitHub or git source travels as it
+// is; a folder's path is this computer's own, so only From (the
+// repository traced here, as Collect carries it) is told.
+func sharedOrigin(tr *tracer, s *Skill) (*Source, string) {
+	if s.Source != nil && (s.Source.Kind == "github" || s.Source.Kind == "git") {
+		return s.Source.clone(), ""
+	}
+	return nil, tr.repoOf(s)
+}
+
+// borrowedOrigin gives a borrowed skill the origin the remote's bundle
+// carries, so the Skills page groups it here as on the remote (#10672).
+// A folder source is the other computer's own path and is left out; an
+// empty source or From from an older remote keeps what this computer knew.
+func borrowedOrigin(dst *Skill, s *CarriedSkill) {
+	if s.Source != nil && (s.Source.Kind == "github" || s.Source.Kind == "git") {
+		dst.Source = s.Source.clone()
+	}
+	if s.From != "" {
+		dst.From = s.From
+	}
 }
 
 // NoAgentsShown says the page shows no agent to tick a skill or the
@@ -494,12 +520,14 @@ func Borrow(id, name string, b *Bundle) (*BorrowResult, error) {
 				out.Kept = append(out.Kept, "skill:"+s.Name)
 				continue
 			case got.Skills[s.Name] == want:
+				borrowedOrigin(cur, s)
 				continue
 			}
 			if err := writeSkill(filepath.Join(stage, s.Name), s); err != nil {
 				return fmt.Errorf("skill %s: %w", s.Name, err)
 			}
 			if cur != nil {
+				borrowedOrigin(cur, s)
 				if err := os.MkdirAll(aside, 0o700); err != nil {
 					return err
 				}
@@ -513,7 +541,9 @@ func Borrow(id, name string, b *Bundle) (*BorrowResult, error) {
 				if b.NoAgents && len(s.Agents) == 0 {
 					to = orNone(skillsTo)
 				}
-				l.Skills = append(l.Skills, &Skill{Name: s.Name, Agents: slices.Clone(to)})
+				n := &Skill{Name: s.Name, Agents: slices.Clone(to)}
+				borrowedOrigin(n, s)
+				l.Skills = append(l.Skills, n)
 				out.Added = append(out.Added, "skill:"+s.Name)
 			}
 			if err := os.Rename(filepath.Join(stage, s.Name), skillDir(s.Name)); err != nil {

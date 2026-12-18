@@ -186,6 +186,128 @@ func TestBorrowRemoteLibrary(t *testing.T) {
 	}
 }
 
+// A Remote magpie is told where its skills came from, so the other
+// magpie's page groups them by repository as this one does; a folder
+// path here is this computer's own and stays here (#10672).
+func TestSharedCarriesSkillOrigin(t *testing.T) {
+	h := sandbox(t)
+	src := filepath.Join(h, "src")
+	skill(t, filepath.Join(src, "folder-skill"), "folder-skill", "Folder skill")
+	if _, err := Put(&Bundle{
+		Instructions: Instructions{Agents: []string{"claude"}},
+		Texts:        map[string]string{},
+		MCP:          []*Server{},
+		Skills: []*CarriedSkill{
+			{Name: "golang-cli", Source: &Source{Kind: "github", Repo: "samber/cc-skills-golang", Path: "skills/golang-cli"}, Agents: []string{"claude"}, Files: map[string][]byte{"SKILL.md": []byte("---\nname: golang-cli\ndescription: Go CLI\n---\n")}},
+			{Name: "openspec", From: "Fission-AI/OpenSpec", Agents: []string{"claude"}, Files: map[string][]byte{"SKILL.md": []byte("---\nname: openspec\ndescription: OpenSpec\n---\n")}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := InstallSkills(src, []string{"folder-skill"}, []string{"claude"}); err != nil {
+		t.Fatal(err)
+	}
+	b, err := Shared()
+	if err != nil {
+		t.Fatal(err)
+	}
+	j, err := json.Marshal(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out Bundle
+	if err := json.Unmarshal(j, &out); err != nil {
+		t.Fatal(err)
+	}
+	by := map[string]*CarriedSkill{}
+	for _, s := range out.Skills {
+		by[s.Name] = s
+	}
+	if s := by["golang-cli"]; s == nil || s.Source == nil || *s.Source != (Source{Kind: "github", Repo: "samber/cc-skills-golang", Path: "skills/golang-cli"}) {
+		t.Fatalf("the GitHub source didn't travel: %+v", s)
+	}
+	if s := by["openspec"]; s == nil || s.From != "Fission-AI/OpenSpec" || s.Source != nil {
+		t.Fatalf("the traced repository didn't travel: %+v", s)
+	}
+	if s := by["folder-skill"]; s == nil || s.Source != nil || s.From != "" {
+		t.Fatalf("a folder skill carried this computer's path: %+v", s)
+	}
+}
+
+// Borrowed skills keep where they came from, for the Skills page to group
+// them as on the remote; skills borrowed before the remote sent it take
+// it on the next read, and an older remote sending none keeps what is
+// already known (#10672).
+func TestBorrowedSkillsKeepTheirOrigin(t *testing.T) {
+	files := func(name string) map[string][]byte {
+		return map[string][]byte{"SKILL.md": []byte("---\nname: " + name + "\ndescription: " + name + "\n---\n")}
+	}
+	bundle := func(origins bool) *Bundle {
+		b := &Bundle{Instructions: Instructions{Agents: []string{"claude"}}, Texts: map[string]string{}, MCP: []*Server{}}
+		for _, name := range []string{"golang-cli", "openspec", "local-one"} {
+			b.Skills = append(b.Skills, &CarriedSkill{Name: name, Agents: []string{"claude"}, Files: files(name)})
+		}
+		if origins {
+			b.Skills[0].Source = &Source{Kind: "github", Repo: "samber/cc-skills-golang", Path: "skills/golang-cli"}
+			b.Skills[1].From = "Fission-AI/OpenSpec"
+			b.Skills = append(b.Skills, &CarriedSkill{Name: "tavily-search", Source: &Source{Kind: "github", Repo: "tavily-ai/skills", Path: "skills/tasks/tavily-search"}, Agents: []string{"claude"}, Files: files("tavily-search")})
+		}
+		return b
+	}
+	sandbox(t)
+	if _, err := SetBorrow("office", true); err != nil {
+		t.Fatal(err)
+	}
+	// an older remote sends no origins
+	if _, err := Borrow("office", "Office", bundle(false)); err != nil {
+		t.Fatal(err)
+	}
+	if s := mustLoad(t).skill("golang-cli"); s == nil || s.Source != nil || s.From != "" {
+		t.Fatalf("an old remote's bundle gave an origin: %+v", s)
+	}
+	// the remote is updated: the skills already borrowed take its origins,
+	// and the new one arrives with its own
+	if _, err := Borrow("office", "Office", bundle(true)); err != nil {
+		t.Fatal(err)
+	}
+	l := mustLoad(t)
+	tr := &tracer{}
+	for _, c := range []struct{ name, repo string }{
+		{"golang-cli", "samber/cc-skills-golang"},
+		{"openspec", "Fission-AI/OpenSpec"},
+		{"tavily-search", "tavily-ai/skills"},
+		{"local-one", ""},
+	} {
+		s := l.skill(c.name)
+		if s == nil {
+			t.Fatalf("%s was not borrowed", c.name)
+		}
+		if got := tr.repoOf(s); got != c.repo {
+			t.Fatalf("%s groups under %q, want %q", c.name, got, c.repo)
+		}
+	}
+	if s := l.skill("golang-cli"); s.Source == nil || *s.Source != (Source{Kind: "github", Repo: "samber/cc-skills-golang", Path: "skills/golang-cli"}) || !slices.Equal(s.Agents, []string{"claude"}) {
+		t.Fatalf("the borrowed GitHub skill lost its source: %+v", s)
+	}
+	if s := l.skill("openspec"); s.Source != nil || s.From != "Fission-AI/OpenSpec" || !slices.Equal(s.Agents, []string{"claude"}) {
+		t.Fatalf("the borrowed traced skill lost its From: %+v", s)
+	}
+	if s := l.skill("local-one"); s.Source != nil || s.From != "" {
+		t.Fatalf("a skill with no origin got one: %+v", s)
+	}
+	// an older remote sending none again doesn't clear what is known
+	if _, err := Borrow("office", "Office", bundle(false)); err != nil {
+		t.Fatal(err)
+	}
+	l = mustLoad(t)
+	if s := l.skill("golang-cli"); s.Source == nil || s.Source.Repo != "samber/cc-skills-golang" {
+		t.Fatalf("an old bundle cleared the source: %+v", s.Source)
+	}
+	if s := l.skill("openspec"); s.From != "Fission-AI/OpenSpec" {
+		t.Fatalf("an old bundle cleared From: %+v", s)
+	}
+}
+
 // A skill taken and not changed goes when the remote drops it or the
 // switch goes off; one the user removed is not brought back.
 func TestBorrowedSkillGoesWithTheRemote(t *testing.T) {
